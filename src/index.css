@@ -25,6 +25,17 @@ nav .brand {
   font-size: 1.1rem;
   text-decoration: none;
   margin-right: auto;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+nav .brand-logo {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
 }
 
 nav a {
