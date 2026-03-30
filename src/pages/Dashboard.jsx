@@ -6,16 +6,17 @@ const nextId = () => String(_nextId++);
 
 function resolveFormula(item, products) {
   if (item.formulaOverride && item.formulaOverride.length > 0) return item.formulaOverride;
-  const product = products.find((p) => p.id === item.productId);
-  return product?.rawMaterials || [];
+  return products.find((p) => p.id === item.productId)?.rawMaterials || [];
 }
 
-// Simulate feasibility in order, respecting formula overrides
 function simulateFeasibility(staging, rawMaterials, products) {
   const matStock = {};
   rawMaterials.forEach((m) => (matStock[m.id] = m.quantity));
-  const prodStock = {};
-  products.forEach((p) => (prodStock[p.id] = p.stock || 0));
+
+  const lotStock = {};
+  products.forEach((p) =>
+    (p.lots || []).forEach((l) => { lotStock[l.lotId] = l.remaining; })
+  );
 
   return staging.map((item) => {
     const product = products.find((p) => p.id === item.productId);
@@ -24,9 +25,11 @@ function simulateFeasibility(staging, rawMaterials, products) {
     if (qty <= 0) return { ...item, feasible: null };
 
     if (item.type === "dispatch") {
-      const available = prodStock[item.productId];
-      if (available >= qty) { prodStock[item.productId] -= qty; return { ...item, feasible: true }; }
-      return { ...item, feasible: false, reason: `Only ${available} unit(s) in stock` };
+      if (!item.lotId) return { ...item, feasible: false, reason: "Select a lot to dispatch from" };
+      if (lotStock[item.lotId] === undefined) return { ...item, feasible: false, reason: "Lot not found" };
+      const available = lotStock[item.lotId];
+      if (available >= qty) { lotStock[item.lotId] -= qty; return { ...item, feasible: true }; }
+      return { ...item, feasible: false, reason: `Only ${available} remaining in this lot` };
     }
 
     if (item.type === "produce") {
@@ -34,16 +37,22 @@ function simulateFeasibility(staging, rawMaterials, products) {
       const shortages = [];
       formula.forEach((rm) => {
         const needed = rm.quantity * qty;
-        const available = matStock[rm.materialId] ?? 0;
-        if (available < needed) shortages.push({ name: rm.materialName, needed, available, unit: rm.unit });
+        const avail = matStock[rm.materialId] ?? 0;
+        if (avail < needed) shortages.push({ name: rm.materialName, needed, available: avail, unit: rm.unit });
       });
       if (shortages.length > 0) return { ...item, feasible: false, shortages };
       formula.forEach((rm) => { matStock[rm.materialId] -= rm.quantity * qty; });
-      prodStock[item.productId] = (prodStock[item.productId] || 0) + qty;
       return { ...item, feasible: true };
     }
+
     return { ...item, feasible: false };
   });
+}
+
+function lotLabel(lot, index) {
+  const date = new Date(lot.producedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+  const formulaShort = (lot.formula || []).map((f) => `${f.materialName}: ${f.quantity} ${f.unit}`).join(", ");
+  return `Lot #${index + 1} · ${date} · ${lot.remaining} left${lot.isOverride ? " · custom" : ""}  [${formulaShort}]`;
 }
 
 function StatCard({ label, value, sub, color }) {
@@ -66,17 +75,15 @@ function FeasibilityBadge({ item }) {
       </span>
     );
   }
-  return <span className="badge badge-red" title={item.reason}>No Stock ⓘ</span>;
+  return <span className="badge badge-red" title={item.reason}>{item.reason || "No Stock"} ⓘ</span>;
 }
 
-// Inline formula editor for a single produce row
 function FormulaEditor({ item, products, rawMaterials, onChange }) {
   const product = products.find((p) => p.id === item.productId);
   const formula = item.formulaOverride ?? product?.rawMaterials ?? [];
 
-  const updateRow = (i, field, value) => {
-    const updated = formula.map((r, idx) => idx === i ? { ...r, [field]: field === "quantity" ? value : value } : r);
-    onChange(updated);
+  const updateMaterial = (i, updates) => {
+    onChange(formula.map((r, idx) => idx === i ? { ...r, ...updates } : r));
   };
 
   const removeRow = (i) => onChange(formula.filter((_, idx) => idx !== i));
@@ -88,23 +95,20 @@ function FormulaEditor({ item, products, rawMaterials, onChange }) {
     onChange([...formula, { materialId: mat.id, materialName: mat.name, quantity: "", unit: mat.unit }]);
   };
 
-  const resetToDefault = () => onChange(null); // null = use product default
-
   return (
     <tr>
       <td colSpan={6} style={{ padding: "0 0.75rem 0.75rem 2.5rem", background: "#f7fafc" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "1rem", marginBottom: "0.5rem" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", marginBottom: "0.5rem" }}>
           <span style={{ fontSize: "0.8rem", fontWeight: 600, color: "#4a5568" }}>
-            Formula {item.formulaOverride ? <span style={{ color: "#b7791f", fontSize: "0.75rem" }}>(custom)</span> : <span style={{ color: "#718096", fontSize: "0.75rem" }}>(default)</span>}
+            Formula {item.formulaOverride ? <span style={{ color: "#b7791f", fontSize: "0.75rem" }}>(custom — only for this run)</span> : <span style={{ color: "#718096", fontSize: "0.75rem" }}>(default)</span>}
           </span>
           {item.formulaOverride && (
-            <button className="btn-secondary" style={{ fontSize: "0.72rem", padding: "0.15rem 0.5rem" }} onClick={resetToDefault}>Reset to default</button>
+            <button className="btn-secondary" style={{ fontSize: "0.72rem", padding: "0.15rem 0.5rem" }} onClick={() => onChange(null)}>Reset to default</button>
           )}
           {rawMaterials.length > 0 && (
             <button className="btn-secondary" style={{ fontSize: "0.72rem", padding: "0.15rem 0.5rem" }} onClick={addRow}>+ Add material</button>
           )}
         </div>
-        {formula.length === 0 && <p style={{ fontSize: "0.8rem", color: "#a0aec0" }}>No materials. Add one above.</p>}
         {formula.map((row, i) => (
           <div key={i} style={{ display: "flex", gap: "0.5rem", alignItems: "center", marginBottom: "0.35rem" }}>
             <select
@@ -112,18 +116,15 @@ function FormulaEditor({ item, products, rawMaterials, onChange }) {
               style={{ fontSize: "0.82rem" }}
               onChange={(e) => {
                 const mat = rawMaterials.find((m) => m.id === e.target.value);
-                updateRow(i, "materialId", e.target.value);
-                const updated = formula.map((r, idx) => idx === i ? { ...r, materialId: mat.id, materialName: mat.name, unit: mat.unit } : r);
-                onChange(updated);
+                updateMaterial(i, { materialId: mat.id, materialName: mat.name, unit: mat.unit });
               }}
             >
               {rawMaterials.map((m) => <option key={m.id} value={m.id}>{m.name} ({m.unit})</option>)}
             </select>
             <input
               type="number" min="0" step="any" placeholder="Qty"
-              value={row.quantity}
-              style={{ width: 80, fontSize: "0.82rem" }}
-              onChange={(e) => updateRow(i, "quantity", e.target.value)}
+              value={row.quantity} style={{ width: 80, fontSize: "0.82rem" }}
+              onChange={(e) => updateMaterial(i, { quantity: e.target.value })}
             />
             <span style={{ fontSize: "0.78rem", color: "#718096" }}>{row.unit}</span>
             <button className="btn-danger" style={{ fontSize: "0.72rem", padding: "0.15rem 0.4rem" }} onClick={() => removeRow(i)}>×</button>
@@ -144,8 +145,8 @@ export default function Dashboard() {
   const [rawMaterials, setRawMaterials] = useState([]);
   const [products, setProducts] = useState([]);
   const [batches, setBatches] = useState([]);
-  const [staging, setStaging] = useState([]); // { id, type, productId, quantity, formulaOverride }
-  const [expandedFormula, setExpandedFormula] = useState({}); // { [stagingId]: bool }
+  const [staging, setStaging] = useState([]);
+  const [expandedFormula, setExpandedFormula] = useState({});
   const [checked, setChecked] = useState([]);
   const [executing, setExecuting] = useState(false);
   const [execResult, setExecResult] = useState(null);
@@ -173,16 +174,31 @@ export default function Dashboard() {
 
   const addRow = (type) => {
     if (products.length === 0) return;
-    setStaging((prev) => [...prev, { id: nextId(), type, productId: products[0].id, quantity: "", formulaOverride: null }]);
+    const first = products[0];
+    const firstLot = type === "dispatch" ? (first.lots || []).find((l) => l.remaining > 0) : null;
+    setStaging((prev) => [...prev, {
+      id: nextId(), type,
+      productId: first.id,
+      lotId: firstLot?.lotId || null,
+      quantity: "",
+      formulaOverride: null,
+    }]);
     setExecResult(null);
   };
 
   const updateRow = (id, field, value) => {
-    setStaging((prev) => prev.map((r) => r.id === id ? { ...r, [field]: value } : r));
-    if (field === "productId") {
-      // reset formula override when product changes
-      setStaging((prev) => prev.map((r) => r.id === id ? { ...r, formulaOverride: null } : r));
-    }
+    setStaging((prev) => prev.map((r) => {
+      if (r.id !== id) return r;
+      const updated = { ...r, [field]: value };
+      // When product changes in dispatch, auto-pick first available lot
+      if (field === "productId") {
+        const product = products.find((p) => p.id === value);
+        const firstLot = (product?.lots || []).find((l) => l.remaining > 0);
+        updated.lotId = firstLot?.lotId || null;
+        updated.formulaOverride = null;
+      }
+      return updated;
+    }));
     setExecResult(null);
   };
 
@@ -195,7 +211,13 @@ export default function Dashboard() {
     setExpandedFormula((prev) => { const n = { ...prev }; delete n[id]; return n; });
   };
 
-  const toggleFormula = (id) => setExpandedFormula((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggleFormula = (id, row) => {
+    if (!expandedFormula[id] && !row.formulaOverride) {
+      const product = products.find((p) => p.id === row.productId);
+      setFormulaOverride(id, JSON.parse(JSON.stringify(product?.rawMaterials || [])));
+    }
+    setExpandedFormula((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const feasibleCount = checked.filter((c) => c.feasible === true).length;
 
@@ -222,8 +244,7 @@ export default function Dashboard() {
     const qty = Number(restockQty);
     if (isNaN(qty) || qty < 0) return;
     await axios.patch(`/api/raw-materials/${id}`, { quantity: qty });
-    setRestockId(null);
-    setRestockQty("");
+    setRestockId(null); setRestockQty("");
     load();
   };
 
@@ -234,7 +255,6 @@ export default function Dashboard() {
     <div className="page">
       <h1>Dashboard</h1>
 
-      {/* Stats */}
       <div className="stats-row">
         <StatCard label="Raw Material Types" value={rawMaterials.length} color="#2d6a4f" />
         <StatCard label="Product Types" value={products.length} color="#2b6cb0" />
@@ -258,18 +278,14 @@ export default function Dashboard() {
             <table>
               <thead>
                 <tr>
-                  <th>#</th>
-                  <th>Action</th>
-                  <th>Product</th>
-                  <th>Qty</th>
-                  <th>Status</th>
-                  <th></th>
+                  <th>#</th><th>Action</th><th>Product / Lot</th><th>Qty</th><th>Status</th><th></th>
                 </tr>
               </thead>
               <tbody>
                 {staging.map((row, i) => {
                   const result = checked[i];
-                  const isExpanded = expandedFormula[row.id];
+                  const product = products.find((p) => p.id === row.productId);
+                  const availableLots = (product?.lots || []).filter((l) => l.remaining > 0);
                   return (
                     <>
                       <tr key={row.id}>
@@ -278,26 +294,42 @@ export default function Dashboard() {
                           <span className={`action-badge ${row.type}`}>{row.type === "produce" ? "Produce" : "Dispatch"}</span>
                         </td>
                         <td>
-                          <div style={{ display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                          <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
                             <select value={row.productId} onChange={(e) => updateRow(row.id, "productId", e.target.value)}>
-                              {products.map((p) => (
-                                <option key={p.id} value={p.id}>{p.name}{row.type === "dispatch" ? ` (stock: ${p.stock || 0})` : ""}</option>
-                              ))}
+                              {products.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
                             </select>
+
+                            {/* Lot selector — only for dispatch */}
+                            {row.type === "dispatch" && (
+                              availableLots.length === 0 ? (
+                                <span style={{ fontSize: "0.78rem", color: "#c53030" }}>No lots in stock for this product</span>
+                              ) : (
+                                <select
+                                  value={row.lotId || ""}
+                                  style={{ fontSize: "0.8rem" }}
+                                  onChange={(e) => updateRow(row.id, "lotId", e.target.value)}
+                                >
+                                  <option value="" disabled>Select lot…</option>
+                                  {availableLots.map((lot, idx) => {
+                                    const globalIdx = (product.lots || []).findIndex((l) => l.lotId === lot.lotId);
+                                    return (
+                                      <option key={lot.lotId} value={lot.lotId}>
+                                        {lotLabel(lot, globalIdx)}
+                                      </option>
+                                    );
+                                  })}
+                                </select>
+                              )
+                            )}
+
+                            {/* Formula edit — only for produce */}
                             {row.type === "produce" && (
                               <button
                                 className="btn-secondary"
                                 style={{ fontSize: "0.72rem", padding: "0.15rem 0.5rem", width: "fit-content" }}
-                                onClick={() => {
-                                  if (!isExpanded && !row.formulaOverride) {
-                                    // initialise override from default so user sees it pre-filled
-                                    const product = products.find((p) => p.id === row.productId);
-                                    setFormulaOverride(row.id, JSON.parse(JSON.stringify(product?.rawMaterials || [])));
-                                  }
-                                  toggleFormula(row.id);
-                                }}
+                                onClick={() => toggleFormula(row.id, row)}
                               >
-                                {isExpanded ? "Hide Formula" : row.formulaOverride ? "Edit Formula (custom)" : "Edit Formula"}
+                                {expandedFormula[row.id] ? "Hide Formula" : row.formulaOverride ? "Edit Formula (custom)" : "Edit Formula"}
                               </button>
                             )}
                           </div>
@@ -313,7 +345,8 @@ export default function Dashboard() {
                         <td>{result && <FeasibilityBadge item={result} />}</td>
                         <td><button className="btn-danger" onClick={() => removeRow(row.id)}>×</button></td>
                       </tr>
-                      {isExpanded && row.type === "produce" && (
+
+                      {expandedFormula[row.id] && row.type === "produce" && (
                         <FormulaEditor
                           key={`fe-${row.id}`}
                           item={row}
@@ -352,9 +385,7 @@ export default function Dashboard() {
       <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "1.5rem" }}>
         <div className="card">
           <h2>Raw Material Stock</h2>
-          {rawMaterials.length === 0 ? (
-            <p className="empty">No raw materials.</p>
-          ) : (
+          {rawMaterials.length === 0 ? <p className="empty">No raw materials.</p> : (
             <table>
               <thead><tr><th>Material</th><th>Stock</th><th>Unit</th><th></th></tr></thead>
               <tbody>
@@ -362,11 +393,10 @@ export default function Dashboard() {
                   <tr key={m.id}>
                     <td>{m.name}</td>
                     <td>
-                      {restockId === m.id ? (
-                        <input type="number" min="0" step="any" value={restockQty} onChange={(e) => setRestockQty(e.target.value)} style={{ width: 80 }} autoFocus />
-                      ) : (
-                        <span style={{ color: m.quantity === 0 ? "#c53030" : "inherit", fontWeight: m.quantity === 0 ? 600 : 400 }}>{m.quantity}</span>
-                      )}
+                      {restockId === m.id
+                        ? <input type="number" min="0" step="any" value={restockQty} onChange={(e) => setRestockQty(e.target.value)} style={{ width: 80 }} autoFocus />
+                        : <span style={{ color: m.quantity === 0 ? "#c53030" : "inherit", fontWeight: m.quantity === 0 ? 600 : 400 }}>{m.quantity}</span>
+                      }
                     </td>
                     <td>{m.unit}</td>
                     <td>
@@ -387,21 +417,40 @@ export default function Dashboard() {
         </div>
 
         <div className="card">
-          <h2>Product Stock</h2>
-          {products.length === 0 ? (
-            <p className="empty">No products.</p>
-          ) : (
-            <table>
-              <thead><tr><th>Product</th><th>In Stock</th></tr></thead>
-              <tbody>
-                {products.map((p) => (
-                  <tr key={p.id}>
-                    <td>{p.name}</td>
-                    <td><span style={{ color: (p.stock || 0) === 0 ? "#a0aec0" : "#2d6a4f", fontWeight: 600 }}>{p.stock || 0}</span></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <h2>Product Stock (by Lot)</h2>
+          {products.length === 0 ? <p className="empty">No products.</p> : (
+            products.map((p) => {
+              const activeLots = (p.lots || []).filter((l) => l.remaining > 0);
+              return (
+                <div key={p.id} style={{ marginBottom: "1rem" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "0.35rem" }}>
+                    <span style={{ fontWeight: 600, fontSize: "0.9rem" }}>{p.name}</span>
+                    <span style={{ color: (p.stock || 0) === 0 ? "#a0aec0" : "#2d6a4f", fontWeight: 700, fontSize: "1rem" }}>
+                      {p.stock || 0} total
+                    </span>
+                  </div>
+                  {activeLots.length === 0 ? (
+                    <span style={{ fontSize: "0.78rem", color: "#a0aec0" }}>No stock</span>
+                  ) : (
+                    activeLots.map((lot, idx) => {
+                      const globalIdx = (p.lots || []).findIndex((l) => l.lotId === lot.lotId);
+                      return (
+                        <div key={lot.lotId} style={{ fontSize: "0.78rem", color: "#4a5568", padding: "0.2rem 0", borderBottom: "1px solid #f0f4f8", display: "flex", justifyContent: "space-between" }}>
+                          <span>
+                            Lot #{globalIdx + 1}
+                            {lot.isOverride && <span style={{ color: "#b7791f", marginLeft: "0.3rem" }}>custom</span>}
+                            <span style={{ color: "#a0aec0", marginLeft: "0.4rem" }}>
+                              [{(lot.formula || []).map((f) => `${f.materialName}: ${f.quantity} ${f.unit}`).join(", ")}]
+                            </span>
+                          </span>
+                          <span style={{ fontWeight: 600, color: "#2d6a4f" }}>{lot.remaining} left</span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       </div>
@@ -414,35 +463,33 @@ export default function Dashboard() {
         ) : (
           <table>
             <thead>
-              <tr>
-                <th>Date</th>
-                <th>Type</th>
-                <th>Product</th>
-                <th>Qty</th>
-                <th>Formula Used</th>
-              </tr>
+              <tr><th>Date</th><th>Type</th><th>Product</th><th>Qty</th><th>Lot</th><th>Formula Used</th></tr>
             </thead>
             <tbody>
-              {batches.map((b) => (
-                <tr key={b.id}>
-                  <td style={{ whiteSpace: "nowrap", color: "#718096", fontSize: "0.82rem" }}>{formatDate(b.createdAt)}</td>
-                  <td><span className={`action-badge ${b.type}`}>{b.type === "produce" ? "Produced" : "Dispatched"}</span></td>
-                  <td>{b.productName}</td>
-                  <td style={{ fontWeight: 600 }}>{b.quantity}</td>
-                  <td>
-                    {b.type === "dispatch" ? (
-                      <span style={{ color: "#a0aec0", fontSize: "0.82rem" }}>—</span>
-                    ) : (
-                      <div>
-                        {b.formula?.map((f, i) => (
-                          <span key={i} className="tag">{f.materialName}: {f.quantity} {f.unit}</span>
-                        ))}
-                        {b.isOverride && <span style={{ fontSize: "0.72rem", color: "#b7791f", marginLeft: "0.25rem" }}>custom</span>}
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {batches.map((b) => {
+                const product = products.find((p) => p.id === b.productId);
+                const lotIndex = b.lotId
+                  ? (product?.lots || []).findIndex((l) => l.lotId === b.lotId)
+                  : -1;
+                const formula = b.type === "produce" ? b.formula : b.lotFormula;
+                return (
+                  <tr key={b.id}>
+                    <td style={{ whiteSpace: "nowrap", color: "#718096", fontSize: "0.82rem" }}>{formatDate(b.createdAt)}</td>
+                    <td><span className={`action-badge ${b.type}`}>{b.type === "produce" ? "Produced" : "Dispatched"}</span></td>
+                    <td>{b.productName}</td>
+                    <td style={{ fontWeight: 600 }}>{b.quantity}</td>
+                    <td style={{ fontSize: "0.82rem", color: "#718096" }}>
+                      {lotIndex >= 0 ? `Lot #${lotIndex + 1}` : "—"}
+                    </td>
+                    <td>
+                      {formula?.map((f, i) => (
+                        <span key={i} className="tag">{f.materialName}: {f.quantity} {f.unit}</span>
+                      )) || <span style={{ color: "#a0aec0", fontSize: "0.82rem" }}>—</span>}
+                      {b.isOverride && <span style={{ fontSize: "0.72rem", color: "#b7791f", marginLeft: "0.25rem" }}>custom</span>}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
